@@ -305,6 +305,14 @@ def validate_paired_guard(guard, metric):
             raise ValueError("Paired guard needs a non-negative min_gain or max_regression")
 
 
+def _display_number(value):
+    try:
+        converted = value.numerator if value.denominator == 1 else float(value)
+    except OverflowError:
+        return None
+    return converted if number(converted) else None
+
+
 def paired_guard(guard, base, candidate):
     result = {**guard, "baseline": base if number(base) else None,
               "actual": candidate if number(candidate) else None, "passed": False}
@@ -314,30 +322,21 @@ def paired_guard(guard, base, candidate):
     base_decimal, candidate_decimal = Fraction(str(base)), Fraction(str(candidate))
     delta_decimal = (candidate_decimal - base_decimal if guard["direction"] == "higher_is_better"
                      else base_decimal - candidate_decimal)
-    try:
-        if unit == "speedup_ratio":
-            if base <= 0 or candidate <= 0:
-                return {**result, "reason": "NON_POSITIVE_SPEEDUP_METRIC"}
-            ratio_decimal = base_decimal / candidate_decimal
-            ratio = ratio_decimal.numerator if ratio_decimal.denominator == 1 else float(ratio_decimal)
-            if not number(ratio):
-                return {**result, "reason": "NON_FINITE_COMPARISON"}
-            return {**result, "ratio": ratio, "ratio_exact": str(ratio_decimal),
-                    "passed": ratio_decimal >= Fraction(str(guard["min_ratio"]))}
-        if unit == "relative_fraction" and base == 0:
-            if guard.get("zero_baseline_policy") == "require_non_worse":
-                return {**result, "reason": "ZERO_BASE_NON_WORSE",
-                        "passed": delta_decimal >= 0 and guard.get("min_gain", 0) == 0}
-            return {**result, "reason": "ZERO_BASELINE_FOR_RELATIVE_METRIC"}
-        change_decimal = delta_decimal if unit == "absolute" else delta_decimal / abs(base_decimal)
-        change = change_decimal.numerator if change_decimal.denominator == 1 else float(change_decimal)
-    except OverflowError:
-        return {**result, "reason": "NON_FINITE_COMPARISON"}
-    if not number(change):
-        return {**result, "reason": "NON_FINITE_COMPARISON"}
+    if unit == "speedup_ratio":
+        if base <= 0 or candidate <= 0:
+            return {**result, "reason": "NON_POSITIVE_SPEEDUP_METRIC"}
+        ratio_decimal = base_decimal / candidate_decimal
+        return {**result, "ratio": _display_number(ratio_decimal), "ratio_exact": str(ratio_decimal),
+                "passed": ratio_decimal >= Fraction(str(guard["min_ratio"]))}
+    if unit == "relative_fraction" and base == 0:
+        if guard.get("zero_baseline_policy") == "require_non_worse":
+            return {**result, "reason": "ZERO_BASE_NON_WORSE",
+                    "passed": delta_decimal >= 0 and guard.get("min_gain", 0) == 0}
+        return {**result, "reason": "ZERO_BASELINE_FOR_RELATIVE_METRIC"}
+    change_decimal = delta_decimal if unit == "absolute" else delta_decimal / abs(base_decimal)
     passed = ("min_gain" not in guard or change_decimal >= Fraction(str(guard["min_gain"]))) and (
         "max_regression" not in guard or -change_decimal <= Fraction(str(guard["max_regression"])))
-    return {**result, "change": change, "change_exact": str(change_decimal), "passed": passed}
+    return {**result, "change": _display_number(change_decimal), "change_exact": str(change_decimal), "passed": passed}
 
 
 def validate_plan(plan, project_ids):
@@ -424,7 +423,9 @@ def validate_plan(plan, project_ids):
             elif guard.get("op") not in ("le", "ge") or not number(guard.get("value")):
                 raise ValueError("Each candidate guard needs op le/ge and numeric value")
     limits = {**LIMITS, **plan.get("limits", {})}
-    if not (set(limits) == set(LIMITS) and all(number(v) for v in limits.values())
+    if not (set(limits) == set(LIMITS)
+            and all(type(limits[k]) is int for k in ("timeout", "memory_mb", "pids"))
+            and number(limits["cpus"])
             and 1 <= limits["timeout"] <= 3600 and 64 <= limits["memory_mb"] <= 16384 and 0.1 <= limits["cpus"] <= 16 and 8 <= limits["pids"] <= 1024):
         raise ValueError("limits out of range")
     return {**plan, "limits": limits}
@@ -988,12 +989,8 @@ def score(plan, arms):
         if number(base) and number(cand):
             delta_decimal = (Fraction(str(cand)) - Fraction(str(base)) if spec["direction"] == "increase"
                              else Fraction(str(base)) - Fraction(str(cand)))
-            try:
-                delta = delta_decimal.numerator if delta_decimal.denominator == 1 else float(delta_decimal)
-            except OverflowError:
-                delta = None
-            delta = delta if number(delta) else None
-            met = delta is not None and delta_decimal >= Fraction(str(spec["min_delta"]))
+            delta = _display_number(delta_decimal)
+            met = delta_decimal >= Fraction(str(spec["min_delta"]))
         guards = []
         for guard in spec["guards"]:
             actual = next((c["actual"] for c in checks if c["metric"] == guard["metric"] and c["arm"] == "candidate"), None)

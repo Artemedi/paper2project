@@ -16,7 +16,9 @@ def evidence_key(job_id, project, analysis, finding_id, bindings, author):
 
 def quote_matches(lines, start, end, quote):
     return (type(start) is int and type(end) is int and 1 <= start <= end <= len(lines)
-            and isinstance(quote, str) and 8 <= len(quote.strip()) <= 2000 and end - start < 12
+            and isinstance(quote, str) and len(quote) <= 2000 and 8 <= len(quote.strip()) <= 2000
+            and not quote.startswith("\n") and not quote.endswith("\n")
+            and end - start < 12
             and quote.count("\n") == end - start and quote in "\n".join(lines[start - 1:end]))
 
 

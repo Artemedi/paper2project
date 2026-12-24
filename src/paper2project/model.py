@@ -13,7 +13,7 @@ import urllib.error
 import urllib.parse
 import urllib.request
 
-from .store import loads
+from .store import WorkspaceBusy, loads
 
 MAX_RESPONSE = 4 * 1024 * 1024
 SYSTEM = (
@@ -131,6 +131,8 @@ def analyze(app, job_id, endpoint, query="", max_chars=60000, attempts=3, on_sen
         reply = endpoint.complete(messages)
         try:
             return app.submit_analysis(job_id, parse_json(reply), author=f"model:{endpoint.host}/{endpoint.model}")
+        except WorkspaceBusy:
+            raise
         except ValueError as exc:
             error = exc
             messages += [{"role": "assistant", "content": reply if isinstance(reply, str) else ""},

@@ -167,14 +167,24 @@ def public_url(url):
 
 class PinnedHTTPSConnection(http.client.HTTPSConnection):
     """Resolve once, validate every address, then connect to a validated address: no second lookup can rebind it."""
+    def __init__(self, host, port=None, deadline=None, **kwargs):
+        super().__init__(host, port=port, **kwargs)
+        self.deadline = deadline
+
     def connect(self):
         infos = socket.getaddrinfo(self.host,self.port or 443,type=socket.SOCK_STREAM)
         for info in infos:
             check_address(info[4][0],self.host)
         last = None
         for info in infos:  # every address was validated above; try them in resolver order like a normal client
+            conn_timeout = self.timeout
+            if self.deadline is not None:
+                remaining = self.deadline - time.monotonic()
+                if remaining <= 0:
+                    raise TimeoutError("Research download exceeded total time limit")
+                conn_timeout = remaining if conn_timeout is None else min(conn_timeout, remaining)
             try:
-                sock = socket.create_connection((info[4][0],self.port or 443),self.timeout,self.source_address)
+                sock = socket.create_connection((info[4][0],self.port or 443),conn_timeout,self.source_address)
                 break
             except OSError as exc:
                 last = exc
@@ -188,12 +198,26 @@ class PinnedHTTPSConnection(http.client.HTTPSConnection):
 
 
 class PinnedHTTPS(urllib.request.HTTPSHandler):
+    def __init__(self, deadline=None, **kwargs):
+        super().__init__(**kwargs)
+        self.deadline = deadline
+
     def https_open(self,req):
-        return self.do_open(PinnedHTTPSConnection,req,context=self._context)
+        return self.do_open(
+            lambda host, **kw: PinnedHTTPSConnection(host, deadline=self.deadline, **kw),
+            req,
+            context=self._context,
+        )
 
 
 class Redirect(urllib.request.HTTPRedirectHandler):
+    def __init__(self, deadline=None):
+        super().__init__()
+        self.deadline = deadline
+
     def redirect_request(self,req,fp,code,msg,headers,newurl):
+        if self.deadline is not None and self.deadline - time.monotonic() <= 0:
+            raise TimeoutError("Research download exceeded total time limit")
         public_url(newurl)
         return super().redirect_request(req,fp,code,msg,headers,newurl)
 
@@ -238,8 +262,13 @@ def import_research(store,source,title=None,research_id=None,origin=None):
     if location.startswith(("https://","http://")):
         deadline = time.monotonic() + 90
         public_url(location)
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            raise TimeoutError("Research download exceeded total time limit")
         request = urllib.request.Request(location, headers={"User-Agent": f"Paper2Project/{__version__}"})
-        with urllib.request.build_opener(urllib.request.ProxyHandler({}), Redirect(), PinnedHTTPS()).open(request, timeout=30) as response:
+        with urllib.request.build_opener(
+            urllib.request.ProxyHandler({}), Redirect(deadline=deadline), PinnedHTTPS(deadline=deadline)
+        ).open(request, timeout=min(30, max(0.001, remaining))) as response:
             final_url = response.url
             public_url(final_url)
             raw = read_http_limited(response, MAX_FILE, deadline)

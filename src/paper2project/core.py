@@ -673,10 +673,8 @@ class App:
                         execution.current_runs(self, e, historical=e.get("analysis") != job["analysis"]))
                        for e in execution.experiments(self, job_id)]
         report=self.report(job_id, run_histories={e["id"]: history for e, _, history in experiments})
-        decision_records=self._record_decisions(job_id, report["json"])
         destination=Path(destination).absolute()
         if destination.is_symlink():raise ValueError("Export destination must not be a symlink")
-        destination.parent.mkdir(parents=True,exist_ok=True)
         if destination.exists():raise ValueError("Export destination already exists")
         snapshots = self.snapshots(job)
         redact = export_redactor(self.store.root, experiments, snapshots)
@@ -728,7 +726,6 @@ class App:
                     entry.update({f"{role}_path": token, f"origin_{role}_path": token})
                     portable_plan[role] = {**plan[role], "path": token}
             files[f"experiments/{e['id']}.json"]=encode({"experiment":entry,"plan":portable_plan,"runs":runs})
-        files["decisions.json"]=encode(decision_records)
         if include_memory:
             document_index = []
             for snap in snapshots:
@@ -738,9 +735,12 @@ class App:
                     document_index.append({"document_id": redact(doc["id"]), "member": member,
                                            "sha256": digest(files[member])})
             files["memory/index.json"] = encode(document_index)
+        decision_records=self._record_decisions(job_id, report["json"])
+        files["decisions.json"]=encode(decision_records)
         manifest={"schema":2,"portable_projection":True,
                   "job_id":job_id,"research_snapshot":job["research"]["snapshot"],"project_snapshots":{p["id"]:p["snapshot"] for p in job["projects"]},
                   "memory_included":include_memory,"decision_records":[r["object"] for r in decision_records],"files":{name:digest(data) for name,data in files.items()}}
+        destination.parent.mkdir(parents=True,exist_ok=True)
         temporary = None
         try:
             with tempfile.NamedTemporaryFile(dir=destination.parent, delete=False) as stream:

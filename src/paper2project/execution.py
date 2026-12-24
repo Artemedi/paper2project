@@ -592,7 +592,7 @@ def collect(record, out, stdout, stderr):
     """Hash and parse container output without following symlinks or special files."""
     record["stdout"], record["stderr"] = read_log(stdout), read_log(stderr)
     record["stdout_sha256"], record["stderr_sha256"] = file_digest(stdout), file_digest(stderr)
-    files, entries = {}, 0
+    files, entries, hashed_inodes = {}, 0, {}
     root_fd = os.open(out, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC)
     try:
         pinned = os.fstat(root_fd)
@@ -609,21 +609,34 @@ def collect(record, out, stdout, stderr):
                 if not stat.S_ISREG(info.st_mode):
                     record["error"] = record["error"] or ("Output contains a symlink or special file: " + relative)
                     continue
+                inode_key = (info.st_dev, info.st_ino)
+                if inode_key in hashed_inodes:
+                    cached = hashed_inodes[inode_key]
+                    files[relative] = cached
+                    if cached is None:
+                        record["error"] = record["error"] or f"Output file {relative} exceeds {MAX_OUTPUT_FILE} bytes"
+                    continue
                 hasher, size = hashlib.sha256(), 0
                 with os.fdopen(os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC,
                                       dir_fd=descriptor), "rb") as stream:
-                    if not stat.S_ISREG(os.fstat(stream.fileno()).st_mode):
+                    opened = os.fstat(stream.fileno())
+                    if not stat.S_ISREG(opened.st_mode):
                         raise ValueError("Output entry changed to a special file: " + relative)
+                    if (opened.st_dev, opened.st_ino) != inode_key:
+                        raise ValueError("Output entry changed during collection: " + relative)
                     for block in iter(lambda: stream.read(1 << 20), b""):
                         size += len(block)
                         if size > MAX_OUTPUT_FILE:
                             break
                         hasher.update(block)
                 if size > MAX_OUTPUT_FILE:
+                    hashed_inodes[inode_key] = None
                     files[relative] = None
                     record["error"] = record["error"] or f"Output file {relative} exceeds {MAX_OUTPUT_FILE} bytes"
                 else:
-                    files[relative] = hasher.hexdigest()
+                    digest_hex = hasher.hexdigest()
+                    hashed_inodes[inode_key] = digest_hex
+                    files[relative] = digest_hex
             if entries > MAX_OUTPUT_ENTRIES:
                 break
         record["output_files"] = files
@@ -1083,7 +1096,10 @@ def run_experiment(app, job_id, experiment_id):
         app.store.save("run", run["id"], {**pending, "reason": str(exc)})
         raise ValueError(str(exc)) from exc
     except (KeyboardInterrupt, SystemExit):
-        completed = app.store.get("run", run["id"]).get("arms", {})
+        current = app.store.get("run", run["id"])
+        if current.get("sealed"):
+            raise
+        completed = current.get("arms", {})
         app.store.save("run", run["id"], {**run, "status": "INTERRUPTED", "reason": "Execution was interrupted",
                                          "arms": completed, "checks": [], "reproduced": False, "benefit": None,
                                          "finished_at": now()})

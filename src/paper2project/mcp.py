@@ -128,7 +128,12 @@ def handle(request, app, listing, allow_execution, allow_network, allow_review=F
 
 
 def serve(app, allow_roots=(), allow_execution=False, allow_network=False, allow_review=False):
-    app.allowed_roots = [Path(r).resolve() for r in allow_roots]  # no roots: local imports are denied
+    roots = []
+    for r in allow_roots:
+        if not isinstance(r, str) or not r.strip():
+            raise ValueError("Allowed root must be a non-empty path")
+        roots.append(Path(r).resolve())
+    app.allowed_roots = roots  # no roots: local imports are denied
     listing = tools(app)
     while True:
         line = sys.stdin.buffer.readline(8 * 1024 * 1024 + 1)

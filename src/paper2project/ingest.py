@@ -130,6 +130,13 @@ def import_projects(store, source, layout="auto", name=None, project_id=None):
     return prepared
 
 
+_BLOCKED_NETS = (
+    ipaddress.ip_network("64:ff9b:1::/48"),
+    ipaddress.ip_network("192.88.99.0/24"),
+    ipaddress.ip_network("2002::/16"),
+)
+
+
 def check_address(address,hostname):
     """Refuse non-public destinations; applied to every address actually used for a connection."""
     ip = ipaddress.ip_address(address.split("%")[0])
@@ -142,6 +149,8 @@ def check_address(address,hostname):
         embedded = ip.ipv4_mapped or (ipaddress.IPv4Address(ip.packed[-4:]) if any(
             ip in ipaddress.ip_network(net) for net in ("64:ff9b::/96", "::/96", "::ffff:0:0:0/96")) else None)
     if ip.version == 6 and ip in ipaddress.ip_network("fec0::/10"):
+        raise ValueError("Private research network destination is not allowed")
+    if ip.is_multicast or ip.is_reserved or any(ip in net for net in _BLOCKED_NETS if net.version == ip.version):
         raise ValueError("Private research network destination is not allowed")
     if (embedded is not None and not embedded.is_global) or (not ip.is_global and not fake_ip):
         raise ValueError("Private research network destination is not allowed")
@@ -201,6 +210,9 @@ def read_http_limited(response, max_bytes, deadline):
         block = (response.read1 if hasattr(response, "read1") else response.read)(
             min(65536, max_bytes + 1 - len(content)))
         if not block:
+            remaining_len = getattr(response, "length", None)
+            if remaining_len is not None and remaining_len > 0:
+                raise http.client.IncompleteRead(bytes(content), remaining_len)
             return bytes(content)
         content.extend(block)
         if len(content) > max_bytes:

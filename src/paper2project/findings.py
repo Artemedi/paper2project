@@ -79,22 +79,30 @@ def normalize_findings(rows, assets, blob, research_citation):
 
 
 def supported_tests(row, review):
-    if review and review.get("second_observation") and row["project_artifacts"] and review["premise"] == "supported":
-        return {eid for eid, item in review.get("test_reviews", {}).items()
-                if item["test_link"] == "relevant" and item["second_observation"]}
-    return set()
+    if not (review and row["project_artifacts"]):
+        return set()
+    return {
+        eid for eid, item in review.get("test_reviews", {}).items()
+        if item.get("test_link") == "relevant"
+        and item.get("second_observation")
+        and (item["premise"] if "premise" in item else review.get("premise")) == "supported"
+    }
 
 
-def finding_status(row, review=None):
-    if review and review.get("second_observation") and row["project_artifacts"]:
-        if review["premise"] == "contradicted":
+def finding_status(row, review=None, expected_experiments=None):
+    if review and row["project_artifacts"]:
+        if review.get("second_observation") and review.get("premise") == "contradicted":
             return "REVIEWED_PREMISE_CONTRADICTED"
-        links = {item["test_link"] for item in review.get("test_reviews", {}).values() if item["second_observation"]}
         if supported_tests(row, review):
             return "REVIEWED_APPLICABILITY_SUPPORTED"
-        if links == {"irrelevant"}:
+        test_reviews = review.get("test_reviews", {})
+        expected_ids = set(expected_experiments) if expected_experiments is not None else set(test_reviews)
+        if (expected_ids and expected_ids.issubset(test_reviews)
+                and all(test_reviews[eid].get("test_link") == "irrelevant"
+                        and test_reviews[eid].get("second_observation")
+                        for eid in expected_ids)):
             return "REVIEWED_TEST_LINK_REJECTED"
-        if review["premise"] == "supported":
+        if review.get("second_observation") and review.get("premise") == "supported":
             return "REVIEWED_PREMISE_SUPPORTED"
     if row["proposed"] == "needs_evidence" or not row["project_artifacts"]:
         return "NEEDS_EVIDENCE"

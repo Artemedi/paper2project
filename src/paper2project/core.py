@@ -427,7 +427,8 @@ class App:
         previous = self.store.json(reviews[fid]) if fid in reviews else {}
         test_reviews = dict(previous.get("test_reviews", {})) if previous.get("evidence") == expected else {}
         if binding:
-            test_reviews[binding["experiment_id"]] = {"binding": binding, "test_link": link,
+            test_reviews[binding["experiment_id"]] = {"binding": binding, "premise": premise, "test_link": link,
+                                                      "plan_hash": binding["plan_hash"],
                                                       "reviewer": reviewer.strip(), "second_observation": observation,
                                                       "notes": notes.strip(), "independence_basis": value["independence_basis"]}
         value["test_reviews"] = test_reviews
@@ -435,7 +436,8 @@ class App:
         reviews[fid] = key
         self.store.save("job", job_id, job)
         self.event(job_id, "finding_review", {"project_id": packet["project_id"], "finding_id": fid, "sha256": key})
-        return {"review_hash": key, "status": findings.finding_status(item, value)}
+        expected_ids = [p["binding"]["experiment_id"] for p in packet["planned_tests"] if p["finding_id"] == fid]
+        return {"review_hash": key, "status": findings.finding_status(item, value, expected_experiments=expected_ids)}
 
     @writer
     def review_analysis(self,job_id,decision,notes,reviewer,analysis,project_id=None,evidence=None,verified_experiments=None):

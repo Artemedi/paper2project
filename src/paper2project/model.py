@@ -55,6 +55,8 @@ class Endpoint:
         key = os.environ.get(self.key_env)
         headers = {"Content-Type": "application/json"}
         if key:
+            if any(ord(c) < 0x20 or ord(c) == 0x7f for c in key):
+                raise ValueError("Invalid API key format")
             headers["Authorization"] = "Bearer " + key
         body = json.dumps({"model": self.model, "messages": messages, "temperature": 0,
                            "response_format": {"type": "json_object"}}).encode()

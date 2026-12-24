@@ -664,11 +664,23 @@ def process_tree(root):
             continue
         pids.append(pid)
         try:
-            for task in os.listdir(f"/proc/{pid}/task"):
+            tasks = os.listdir(f"/proc/{pid}/task")
+        except (FileNotFoundError, ProcessLookupError):
+            continue
+        except PermissionError:
+            if process_exited(pid):
+                continue
+            raise
+        for task in tasks:
+            try:
                 with open(f"/proc/{pid}/task/{task}/children") as handle:
                     stack += [int(item) for item in handle.read().split()]
-        except (FileNotFoundError, ProcessLookupError):
-            pass
+            except (FileNotFoundError, ProcessLookupError):
+                continue
+            except PermissionError:
+                if process_exited(pid):
+                    continue
+                raise
     return pids
 
 
@@ -1145,14 +1157,16 @@ def outcome_for_job(app, job, run_histories=None):
             for row in assessment["findings"]:
                 key = reviews.get(row["id"])
                 item_review = app.store.json(key) if key else None
-                bindings = (test_binding(e) for e in project_experiments
-                          if e.get("analysis") == job["analysis"] and e.get("finding_id") == row["id"])
+                bindings = [test_binding(e) for e in project_experiments
+                            if e.get("analysis") == job["analysis"] and e.get("finding_id") == row["id"]]
                 if item_review and item_review["evidence"] != evidence_key(
                         job["id"], project, job["analysis"], row["id"], bindings, job.get("analysis_author")):
                     item_review, key = None, None
                 scoped_support.update(supported_tests(row, item_review))
                 scoped.append({"id": row["id"], "target": row["target"], "proposed": row["proposed"],
-                               "status": "STALE" if job["stale"] else finding_status(row, item_review), "review_hash": key,
+                               "status": "STALE" if job["stale"] else finding_status(
+                                   row, item_review, expected_experiments=[b["experiment_id"] for b in bindings]),
+                               "review_hash": key,
                                "premise_review": item_review["premise"] if item_review else None,
                                "test_links": {eid: review["test_link"] for eid, review in
                                               (item_review or {}).get("test_reviews", {}).items()}})

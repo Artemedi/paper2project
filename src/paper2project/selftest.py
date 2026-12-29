@@ -32,8 +32,8 @@ def selftest():
         pdoc, rdoc = f"project:{project['id']}:project.md", "research:capacity-paper:paper.md"
         analysis = {"summary": "Candidate for a trace study.", "assessments": [{
             "project_id": project["id"], "relevance": "candidate", "rationale": "Both concern LRU prefix caches.",
-            "citations": [{"document_id": pdoc, "start": 3, "end": 3, "quote": "LRU prefix cache"},
-                          {"document_id": rdoc, "start": 3, "end": 3, "quote": "LRU simulator"}], "missing_evidence": ["a real token trace"]}]}
+            "citations": [{"document_id": pdoc, "start": 3, "end": 3, "quote": "We serve 40 req/s"},
+                          {"document_id": rdoc, "start": 3, "end": 3, "quote": "predicts cache hit rate"}], "missing_evidence": ["a real token trace"]}]}
         step("grounded analysis", app.submit_analysis(job["id"], analysis)["state"] == "ANALYZED")
         bad = {**analysis, "assessments": [{**analysis["assessments"][0], "citations": [{**analysis["assessments"][0]["citations"][0], "quote": "invented"}, analysis["assessments"][0]["citations"][1]]}]}
         try:
@@ -49,5 +49,8 @@ def selftest():
         step("stale evidence detected", app.status(job["id"])["state"] == "STALE")
         export = app.export(job["id"], tmp / "report.zip")
         with zipfile.ZipFile(export["path"]) as archive:
-            step("export omits private memory", not any(n.startswith("memory/") for n in archive.namelist()))
+            step("export omits private memory", not any(n.startswith("memory/") for n in archive.namelist())
+                 and all(c["quote"].encode() not in archive.read(name)
+                         for c in analysis["assessments"][0]["citations"]
+                         for name in ("report.json", "report.md")))
     return {"status": "PASS", "steps": steps}

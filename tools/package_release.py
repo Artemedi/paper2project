@@ -7,6 +7,7 @@ import json
 from pathlib import Path
 import subprocess
 import sys
+import tempfile
 import zipfile
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -40,12 +41,10 @@ def collect():
     return found
 
 
-def main():
-    destination = ROOT / "dist" / f"paper2project-{__version__}.zip"
-    destination.parent.mkdir(exist_ok=True)
+def write_archive(stream):
     prefix = f"paper2project-{__version__}/"
     inventory = {}
-    with zipfile.ZipFile(destination, "w", zipfile.ZIP_DEFLATED) as archive:
+    with zipfile.ZipFile(stream, "w", zipfile.ZIP_DEFLATED) as archive:
         for path in collect():
             if path.is_symlink():
                 raise SystemExit("Refusing symlink: " + str(path))
@@ -60,8 +59,32 @@ def main():
         manifest_info.compress_type = zipfile.ZIP_DEFLATED
         manifest_info.external_attr = 0o644 << 16
         archive.writestr(manifest_info, json.dumps(inventory, indent=2, sort_keys=True))
-    print(json.dumps({"path": str(destination), "files": len(inventory), "sha256": hashlib.sha256(destination.read_bytes()).hexdigest(),
-                      "bytes": destination.stat().st_size}, indent=2))
+    return inventory
+
+
+def main():
+    destination = ROOT / "dist" / f"paper2project-{__version__}.zip"
+    destination.parent.mkdir(exist_ok=True)
+    temporary = None
+    try:
+        with tempfile.NamedTemporaryFile(dir=destination.parent, delete=False) as stream:
+            temporary = Path(stream.name)
+            inventory = write_archive(stream)
+            with zipfile.ZipFile(stream) as archive:
+                prefix = destination.stem + "/"
+                if (len(archive.infolist()) != len(inventory) + 1
+                        or json.loads(archive.read(prefix + "MANIFEST.json")) != inventory
+                        or any(hashlib.sha256(archive.read(prefix + name)).hexdigest() != expected
+                               for name, expected in inventory.items())):
+                    raise ValueError("Release ZIP does not match its manifest")
+            stream.seek(0)
+            checksum = hashlib.file_digest(stream, "sha256").hexdigest()
+        size = temporary.stat().st_size
+        temporary.replace(destination)
+    finally:
+        if temporary is not None:
+            temporary.unlink(missing_ok=True)
+    print(json.dumps({"path": str(destination), "files": len(inventory), "sha256": checksum, "bytes": size}, indent=2))
 
 
 if __name__ == "__main__":

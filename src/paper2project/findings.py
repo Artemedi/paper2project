@@ -22,19 +22,33 @@ def quote_matches(lines, start, end, quote):
             and quote.count("\n") == end - start and quote in "\n".join(lines[start - 1:end]))
 
 
-def artifact_anchor(ref, assets, blob):
+def _artifact_ref(ref, assets):
     if not isinstance(ref, dict) or not isinstance(ref.get("name"), str):
         raise ValueError("An artifact reference needs a name and SHA-256")
     asset = assets.get(ref["name"])
     if asset is None or ref.get("sha256") != asset["sha256"]:
         raise ValueError("Finding artifact must match an attachment in this project's frozen snapshot")
-    try:
-        lines = blob(asset["sha256"]).decode("utf-8-sig").splitlines()
-    except UnicodeDecodeError as exc:
-        raise ValueError("Finding artifact must be UTF-8 text") from exc
-    if not quote_matches(lines, ref.get("start"), ref.get("end"), ref.get("quote")):
-        raise ValueError("Finding artifact needs an exact quote and its precise line range")
-    return {k: ref[k] for k in ("name", "sha256", "start", "end", "quote")}
+    return {k: ref.get(k) for k in ("name", "sha256", "start", "end", "quote")}
+
+
+def _check_artifacts(refs, blob):
+    grouped = {}
+    for ref in refs:
+        grouped.setdefault(ref["sha256"], []).append(ref)
+    for key, anchors in grouped.items():
+        try:
+            lines = blob(key).decode("utf-8-sig").splitlines()
+        except UnicodeDecodeError as exc:
+            raise ValueError("Finding artifact must be UTF-8 text") from exc
+        for ref in anchors:
+            if not quote_matches(lines, ref["start"], ref["end"], ref["quote"]):
+                raise ValueError("Finding artifact needs an exact quote and its precise line range")
+
+
+def artifact_anchor(ref, assets, blob):
+    anchor = _artifact_ref(ref, assets)
+    _check_artifacts([anchor], blob)
+    return anchor
 
 
 def normalize_findings(rows, assets, blob, research_citation):
@@ -68,7 +82,7 @@ def normalize_findings(rows, assets, blob, research_citation):
         refs = row.get("project_artifacts", [])
         if not isinstance(refs, list) or len(refs) > 5:
             raise ValueError("Finding project_artifacts must contain at most five references")
-        bound = [artifact_anchor(ref, assets, blob) for ref in refs]
+        bound = [_artifact_ref(ref, assets) for ref in refs]
         missing = row.get("missing_evidence", [])
         if not isinstance(missing, list) or len(missing) > 10 or not all(
                 isinstance(x, str) and 1 <= len(x.strip()) <= 2000 for x in missing):
@@ -77,23 +91,32 @@ def normalize_findings(rows, assets, blob, research_citation):
             raise ValueError("Describe the missing evidence for a deferred or description-only finding")
         normalized.append({"id": fid, **body, "proposed": proposed, "research_citations": citations,
                            "project_artifacts": bound, "missing_evidence": missing})
+    _check_artifacts((ref for row in normalized for ref in row["project_artifacts"]), blob)
     return normalized
 
 
+def contradicted(review):
+    def observed(item):
+        return (bool(item.get("unresolved_contradiction"))
+                or (item.get("premise") == "contradicted" and bool(item.get("second_observation"))))
+
+    return observed(review) or any(observed(item) for item in review.get("test_reviews", {}).values())
+
+
 def supported_tests(row, review):
-    if not (review and row["project_artifacts"]):
+    if not (review and row["project_artifacts"]) or contradicted(review):
         return set()
     return {
         eid for eid, item in review.get("test_reviews", {}).items()
         if item.get("test_link") == "relevant"
         and item.get("second_observation")
-        and (item["premise"] if "premise" in item else review.get("premise")) == "supported"
+        and item.get("premise") == "supported"
     }
 
 
 def finding_status(row, review=None, expected_experiments=None):
     if review and row["project_artifacts"]:
-        if review.get("second_observation") and review.get("premise") == "contradicted":
+        if contradicted(review):
             return "REVIEWED_PREMISE_CONTRADICTED"
         if supported_tests(row, review):
             return "REVIEWED_APPLICABILITY_SUPPORTED"

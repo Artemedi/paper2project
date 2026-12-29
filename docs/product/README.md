@@ -98,6 +98,13 @@ Reviewers judge whether the observations are substantively independent and relev
 Declared names establish attribution only. A finding's test-link review establishes
 whether the test measures the finding. A scoped experiment also needs passing measured
 criteria and a benefit review with a frozen reference to support demonstrated benefit.
+Each relevant test must have its own supported premise and second observation in the
+same review. Re-review older test links that lack a premise judgment. A current
+contradiction backed by a second observation blocks support for the entire finding.
+Review each contradicted test again to resolve its judgment. For unchanged evidence,
+an inconclusive review keeps a link to any unresolved contradiction it would replace.
+Resolving it requires a supported premise with a second observation.
+Submitting the same analysis again with the same author or no author preserves its reviews.
 
 Give the reviewer only the blind packet at the first stage. It shows source context,
 the claims, their premises, exact project anchors, declared data and comparison, and planned
@@ -131,9 +138,21 @@ or unattested coverage status.
 
 `--base-url` and `--model` are required (nothing is assumed). The API key is read from the environment
 variable named by `--key-env` (default `PAPER2PROJECT_API_KEY`); it is never stored, logged or exported.
+If the endpoint echoes that credential in the reply or a decoded analysis field, analysis stops
+before the reply can be saved or sent back for correction.
+For non-streaming Chat Completions, a supplied `finish_reason` must be `stop`. Responses
+without that optional field still undergo the same content and citation checks.
+By default the request uses `response_format.type=json_object`. If your endpoint supports
+strict JSON Schema, add `--structured-output` to `paper2project analyze` to request
+`json_schema` with a per-project assessment and a claim for each citation. This can help
+models that generate malformed JSON. The app still checks project ownership, line ranges
+and exact quotes. If the endpoint rejects this format, omit the flag and retry explicitly.
 The command sends project and research text to that endpoint, so it refuses to run without `--yes-send`.
-Rejected analyses are returned to the model with the validation error (3 attempts). If the local context budget
-would omit chunks, standalone analysis stops before contacting the model. Read the missing material with MCP
+Spell out long options on `analyze`, `review`, `serve` and `export`. Shortened options such as
+`--yes` or `--incl` are rejected to keep consent and access settings explicit.
+Rejected analyses are returned to the model with the validation error (3 attempts). Standalone analysis
+stops before contacting the model if the context budget would omit chunks or if the research or any
+selected project lacks a passage that meets the citation rules. Read the missing material with MCP
 `document_read` or prepare and submit an analysis locally.
 
 ### Host-agent (MCP) mode
@@ -162,6 +181,10 @@ input and output mounts are workspace-owned copies and are relabelled privately 
 and can only touch its own labelled mounts (checked with real Podman on an Enforcing Fedora host). The plan, scorer and workspace are never mounted. Each arm must write
 `/output/result.json`. The host then compares actual JSON values with expected values **you declared before
 the run from an independent source** (hand calculation, published table, other implementation).
+Decimal numbers in experiment plans, references and results must retain their value when converted to a Python float
+and written back to JSON. Values that would round to a different decimal or underflow
+are rejected. Use integers in smaller units when more precision is required.
+Threshold comparisons use the stored decimal values.
 
 ```json
 {"kind": "project_benefit", "project_id": "my-app", "image": "localhost/my-image:tag",
@@ -169,7 +192,9 @@ the run from an independent source** (hand calculation, published table, other i
  "input": {"path": "/abs/inputs"},
  "arms": {"baseline": ["python3", "tool.py", "/input/a.jsonl"], "candidate": ["python3", "tool.py", "/input/b.jsonl"]},
  "metrics": [{"name": "hits", "path": "results.0.page_hits", "comparison": "exact",
-              "expected": {"baseline": 0, "candidate": 2}}],
+              "expected": {"baseline": 0, "candidate": 2}},
+             {"name": "cost", "path": "results.0.cost", "comparison": "exact",
+              "expected": {"baseline": 10, "candidate": 9}}],
  "benefit": {"metric": "hits", "direction": "increase", "min_delta": 2,
              "guards": [{"metric": "cost", "op": "le", "value": 10}]},
  "limits": {"timeout": 120, "memory_mb": 1024, "cpus": 2, "pids": 128}}
@@ -198,7 +223,9 @@ the run from an independent source** (hand calculation, published table, other i
   run requires a current review. In multi-project jobs, review each project separately.
 - Git metadata in a standalone checkout or an allowed linked worktree is compared with the declared revision without running Git. If the metadata cannot be verified, the revision is recorded as unverified (`head_matches: false`). `head_matches: true` only
   means that `.git/HEAD` names the declared commit; it does not prove the working tree is clean or matches that commit.
-  Symlinks and special files (FIFO, socket) in a source or input tree are refused. The whole tree, including `.git` and file modes, is hashed.
+  Registration resolves the top-level directory path before checking allowed roots.
+  Pass the resolved directory to `tree_hash`. Symlinks and special files (FIFO, socket)
+  inside a source or input tree are refused. The hash includes `.git` and file modes.
 - Missing image, runtime, changed source/inputs, non-zero exits, missing `result.json` and failed checks are
   recorded as BLOCKED/FAIL with stdout, stderr, exit codes, timings and output hashes. Nothing skipped passes.
 - Source or input changes after a run turn that evidence STALE.
@@ -238,6 +265,14 @@ This mode does not confirm that the system is fit to execute arbitrary untrusted
 
 - Imported PDF text is extracted without visual review (`TEXT_EXTRACTED_NOT_VISUALLY_REVIEWED`); tables, math,
   figures and supplements need source review or a reviewed package directory.
+  A local file named `.pdf` must start with a PDF signature. Downloaded research retains the requested
+  address and, after a redirect to a different host or path, the final `resolved_url`. These URL
+  fields and an explicit HTTP(S) origin omit query parameters and fragments. A changed destination
+  creates a new snapshot, including when a redirect changes the automatically assigned filename.
+- Source registration requires at least one non-empty file outside Git metadata. The reviewer
+  still checks that the registered entry point actually uses the intended source.
+  Experiment plans, reference tables and result files must have unique JSON object keys at
+  every depth. Ambiguous values are rejected before comparison.
 - A language model is an explicit external requirement; analyses are only as good as the model and reviewer.
 - Not a sandbox against a hostile Podman/kernel; run only code you have inspected.
 - Local evidence hashes detect accidental or casual change, not an actor who can rewrite the whole workspace.
@@ -292,7 +327,8 @@ This mode does not confirm that the system is fit to execute arbitrary untrusted
   With `unit: absolute` or `relative_fraction`, set `min_gain`, `max_regression`, or both.
   Relative change divides the direction-adjusted delta by the absolute baseline. For a zero baseline,
   the default policy fails the relative check, and `zero_baseline_policy: require_non_worse` accepts
-  zero or positive direction-adjusted change in place of the fractional bound. For `speedup_ratio`,
+  zero or positive direction-adjusted change only when `min_gain` is absent or zero.
+  A positive fractional gain cannot be established from a zero baseline. For `speedup_ratio`,
   use `lower_is_better` and `min_ratio`. Both measured values must be positive, and the ratio
   is baseline divided by candidate. Guard failure changes `benefit.met` independently of reproduction.
   These are single-run checks. For stochastic benchmarks, report independent repeats and uncertainty
@@ -309,13 +345,22 @@ This mode does not confirm that the system is fit to execute arbitrary untrusted
   the original plans and decision objects. Their hashes identify the originals, and the manifest
   verifies the exported files. The archive omits log text and downloaded code. Known experiment
   paths, selected host path patterns and known experiment directory names are redacted in supported
-  fields. Review arbitrary text, arguments, metadata and optional memory before sharing.
+  fields. By default project and research citations retain their portable document alias, line range and
+  `quote_sha256` (SHA-256 of the UTF-8 quote), including research citations in scoped findings.
+  Local reports show the quotes. Use `--include-memory` to include citation text and the
+  documents in the archive. Attachment anchors still omit names and quotes. Authored summaries,
+  claims, notes and other free text may repeat source material. Review them before sharing.
+  Redacted metric names receive distinct aliases shared by plans, guards and checks.
+  Scoped reviews preserve each test's premise judgment and linked contradictions,
+  with `null` for missing legacy judgments.
 
 ### Current and historical evidence
 
 Current project decisions use attempts registered against the current analysis. Older
 registrations remain visible as history. A changed container image marks each affected
-attempt stale. Detailed and portable run records retain the original `score_status` and show
+attempt stale. When the image cannot be checked, a previously passing run is also stale until
+the recorded image is available and verified again. It cannot support a new attestation or
+a current benefit verdict in the meantime. Detailed and portable run records retain the original `score_status` and show
 the current evidence status in `status`. Interrupted attempts remain in the history. Attempts are recorded before preflight. A new run,
 export, or decision recording reconciles a leftover `RUNNING` attempt in the same job
 under the workspace writer lock. Read-only views also report an orphaned attempt as
@@ -327,6 +372,21 @@ that lack a seal bound to the specific attempt remain inspectable. Register and 
 new experiment for a current verdict. A legacy review without an evidence hash remains
 in the audit record. Submit a passing review with the current packet hash to finalize
 a verdict.
+
+On upgrade, registered references are checked again against the frozen attachment and plan.
+Older version 2 seals can support a current decision when the sealed result was already canonical
+or the original `result.json` still matches its digest and parses unambiguously to the same object.
+Unverifiable results become stale. Version 3 seals record results checked with the strict reader
+at collection time. Historical plans retain only their normalized form. Review the stored plan
+and register it again from the original file if the original spelling or duplicate keys matter.
+Use a new job with a corrected attachment for an invalid frozen reference.
+
+An older download with a custom origin may lack the requested URL. If its redirect target
+changes filename, verify the source and pass the existing research `--id` to update it.
+
+When reopening an analysis, the app checks its project and research citations and scoped
+attachment references against the snapshots bound to that job. Inconsistent links stop
+reporting and decision recording. This check cannot establish authorship or semantic truth.
 
 ### Measuring workflow throughput
 

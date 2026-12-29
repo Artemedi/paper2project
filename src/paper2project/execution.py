@@ -6,6 +6,7 @@ state never enter the container, so the experiment cannot rewrite its own verdic
 """
 from __future__ import annotations
 
+from contextlib import closing
 import hashlib
 from fractions import Fraction
 import math
@@ -21,7 +22,7 @@ import sys
 import time
 
 from .findings import test_binding, artifact_anchor, evidence_key, finding_status, supported_tests
-from .store import WorkspaceBusy, digest, dumps, loads, now, regular_file, unique
+from .store import WorkspaceBusy, digest, dumps, identifier, loads, now, regular_file, tree_entries, unique
 
 LIMITS = {"timeout": 120, "memory_mb": 1024, "cpus": 2, "pids": 128}
 MAX_RESULT = 1024 * 1024
@@ -81,20 +82,21 @@ def file_digest(path, limit=None):
 
 def bounded_tree(root):
     paths = []
-    for path in root.rglob("*"):
+    for path in tree_entries(root):
         if len(paths) >= MAX_TREE_FILES or len(path.relative_to(root).parts) > 32:
             raise ValueError("Experiment tree exceeds file or depth limits")
         paths.append(path)
     return sorted(paths)
 
 
-def tree_hash(path):
+def tree_hash(path, *, require_source=False):
     """Deterministic hash of everything the container can see: names, modes, content, .git included."""
     raw_root = Path(path)
     if raw_root.is_symlink() or not raw_root.is_dir():
         raise ValueError("Experiment tree must be a real directory: " + str(path))
     root = raw_root.resolve()
     entries, total = [], 0
+    has_content = False
     for item in bounded_tree(root):
         relative = item.relative_to(root).as_posix()
         if item.is_symlink():
@@ -105,12 +107,17 @@ def tree_hash(path):
         if item.is_dir():
             entries.append((relative + "/", mode))
         elif item.is_file():
-            total += item.stat().st_size
+            size = item.stat().st_size
+            total += size
+            if size and ".git" not in item.relative_to(root).parts:
+                has_content = True
             if total > MAX_TREE_BYTES:
                 raise ValueError("Experiment tree exceeds file or byte limits")
-            entries.append((relative, mode, file_digest(item), item.stat().st_size))
+            entries.append((relative, mode, file_digest(item), size))
         else:
             raise ValueError("Special file in experiment tree: " + relative)
+    if require_source and not has_content:
+        raise ValueError("Experiment source needs a non-empty file outside Git metadata")
     return {"sha256": digest(dumps(entries).encode("utf-8", "surrogatepass")), "files": len(entries), "bytes": total}
 
 
@@ -185,12 +192,22 @@ def git_head(source, *, local=None):
     source = Path(source).resolve()
     pointer = source / ".git"
 
-    def read(path, root, limit=4096):
-        if path.resolve() != path or not path.is_relative_to(root) or not path.is_file():
-            return None
+    def read(path, root, limit=4096, *, missing_ok=False):
+        if path.resolve() != path or not path.is_relative_to(root):
+            raise ValueError("Redirected Git metadata")
+        try:
+            mode = path.lstat().st_mode
+        except FileNotFoundError:
+            if missing_ok:
+                return None
+            raise
+        if not stat.S_ISREG(mode):
+            raise ValueError("Expected a regular Git metadata file")
         with path.open("rb") as stream:
             data = stream.read(limit + 1)
-        return data.decode() if len(data) <= limit else None
+        if len(data) > limit:
+            raise ValueError("Oversized Git metadata")
+        return data.decode()
 
     try:
         if pointer.is_symlink():
@@ -221,7 +238,7 @@ def git_head(source, *, local=None):
             found = head
         elif head.startswith("ref: refs/") and ".." not in head:
             ref = head[5:]
-            value = read(common / ref, common)
+            value = read(common / ref, common, missing_ok=True)
             if value is not None:
                 found = value.strip()
             else:
@@ -238,18 +255,28 @@ def git_head(source, *, local=None):
 
 
 def strict_equal(actual, expected):
-    if type(actual) is not type(expected):
-        return False
-    if isinstance(actual, dict):
-        return actual.keys() == expected.keys() and all(strict_equal(actual[k], expected[k]) for k in actual)
-    if isinstance(actual, list):
-        return len(actual) == len(expected) and all(strict_equal(x, y) for x, y in zip(actual, expected))
-    return actual == expected
+    pending = [(actual, expected)]
+    while pending:
+        left, right = pending.pop()
+        if type(left) is not type(right):
+            return False
+        if isinstance(left, dict):
+            if left.keys() != right.keys():
+                return False
+            pending.extend((left[key], right[key]) for key in left)
+        elif isinstance(left, list):
+            if len(left) != len(right):
+                return False
+            pending.extend(zip(left, right))
+        elif left != right:
+            return False
+    return True
 
 
 def extract(value, path):
     for part in path.split("."):
-        if isinstance(value, list) and part.isdigit() and int(part) < len(value):
+        if (isinstance(value, list) and part.isdigit()
+                and len(part) <= len(str(len(value))) and int(part) < len(value)):
             value = value[int(part)]
         elif isinstance(value, dict) and part in value:
             value = value[part]
@@ -438,7 +465,7 @@ def benefit_reference(app, project, reference, plan, source_tree, input_tree):
     asset = app.store.json(project["snapshot"]).get("assets", {}).get(reference)
     if asset is None:
         raise ValueError("reference must name a frozen project attachment")
-    receipt = app.store.json(asset["sha256"])
+    receipt = loads(app.store.blob(asset["sha256"]), exact_numbers=True)
     expected = {metric["name"]: metric["expected"] for metric in plan["metrics"]}
     if (not isinstance(receipt, dict) or type(receipt.get("schema")) is not int or receipt["schema"] != 1
             or not isinstance(receipt.get("method"), str) or not receipt["method"].strip()
@@ -446,11 +473,26 @@ def benefit_reference(app, project, reference, plan, source_tree, input_tree):
             or receipt.get("input_tree") != input_tree["sha256"]
             or dumps(receipt.get("expected")) != dumps(expected)):
         raise ValueError("reference must document its method and match the source, inputs and expected values")
-    return asset["sha256"]
+    return asset["sha256"], receipt
+
+
+def registered_reference(app, experiment, plan):
+    """Revalidate receipts even for experiments registered by a less strict reader."""
+    if "reference" not in plan and not experiment.get("reference_sha256"):
+        return None
+    job = app.store.get("job", experiment["job_id"])
+    project = next((p for p in job["projects"] if p["id"] == experiment["project_id"]), None)
+    if not project or plan["project_id"] != project["id"] or not experiment.get("head_matches"):
+        raise ValueError("Reference is not bound to the registered project and revision")
+    key, receipt = benefit_reference(app, project, plan.get("reference"), plan,
+                                     experiment["source_tree"], experiment["input_tree"])
+    if key != experiment.get("reference_sha256"):
+        raise ValueError("Reference does not match the registered attachment")
+    return receipt
 
 
 def add_experiment(app, job_id, plan):
-    job = app.store.get("job", job_id)
+    job = app.status(job_id)
     if not job["analysis"]:
         raise ValueError("Submit a grounded analysis before registering experiments")
     plan = validate_plan(plan, {p["id"] for p in job["projects"]})
@@ -473,7 +515,7 @@ def add_experiment(app, job_id, plan):
     mount_safe(source)
     if inputs:
         mount_safe(inputs)
-    source_tree = tree_hash(source)  # rejects symlinks and special files before anything inside is read
+    source_tree = tree_hash(source, require_source=True)  # rejects symlinks and special files before anything inside is read
     input_tree = tree_hash(inputs) if inputs else None
     if plan["kind"] == "project_benefit" and not input_tree["bytes"]:
         raise ValueError("project_benefit needs non-empty target data in the input directory")
@@ -484,28 +526,33 @@ def add_experiment(app, job_id, plan):
     if "reference" in plan:
         if plan["kind"] != "project_benefit" or head is None:
             raise ValueError("A benefit reference requires project_benefit and a verified Git source revision in a supported checkout")
-        reference = benefit_reference(app, project, plan["reference"], plan, source_tree, input_tree)
+        reference, _ = benefit_reference(app, project, plan["reference"], plan, source_tree, input_tree)
+    plan_bytes = dumps(plan).encode()
     experiment_id = unique("exp")
     snapshot_dir = app.store.root / "snapshots" / experiment_id
-    source_copy = copy_tree(source, snapshot_dir / "source", source_tree)
-    if head is not None and git_head(source, local=app.local) != head:
-        _rmtree_writable(snapshot_dir)
-        raise ValueError("Source Git revision changed during registration")
+    save_started = False
+    snapshot_dir.mkdir(mode=0o700)
     try:
+        source_copy = copy_tree(source, snapshot_dir / "source", source_tree)
+        if head is not None and git_head(source, local=app.local) != head:
+            raise ValueError("Source Git revision changed during registration")
         inputs = copy_tree(inputs, snapshot_dir / "input", input_tree) if inputs else None
+        entry = {"id": experiment_id, "job_id": job_id, "project_id": plan["project_id"], "kind": plan["kind"],
+                 "plan": app.store.put(plan_bytes), "created_at": now(), "head_matches": head is not None, "analysis": job["analysis"],
+                 "source_tree": source_tree, "input_tree": input_tree,
+                 "source_path": str(source_copy.resolve()), "input_path": str(inputs.resolve()) if inputs else None,
+                 "origin_source_path": plan["source"]["path"], "origin_input_path": plan["input"]["path"] if plan.get("input") else None}
+        if reference:
+            entry["reference_sha256"] = reference
+        if plan.get("finding_id"):
+            entry.update(finding_id=plan["finding_id"], oracle_sha256=plan["provenance"]["oracle"]["sha256"])
+        save_started = True
+        app.store.save("experiment", entry["id"], entry)
     except BaseException:
-        _rmtree_writable(snapshot_dir)
+        # An interrupt can land after the SQLite commit. Never remove a registered copy.
+        if not save_started or not app.store.contains("experiment", experiment_id):
+            _rmtree_writable(snapshot_dir)
         raise
-    entry = {"id": experiment_id, "job_id": job_id, "project_id": plan["project_id"], "kind": plan["kind"],
-             "plan": app.store.put_json(plan), "created_at": now(), "head_matches": head is not None, "analysis": job["analysis"],
-             "source_tree": source_tree, "input_tree": input_tree,
-             "source_path": str(source_copy.resolve()), "input_path": str(inputs.resolve()) if inputs else None,
-             "origin_source_path": plan["source"]["path"], "origin_input_path": plan["input"]["path"] if plan.get("input") else None}
-    if reference:
-        entry["reference_sha256"] = reference
-    if plan.get("finding_id"):
-        entry.update(finding_id=plan["finding_id"], oracle_sha256=plan["provenance"]["oracle"]["sha256"])
-    app.store.save("experiment", entry["id"], entry)
     app.event(job_id, "experiment", {"experiment": entry["id"], "plan": entry["plan"]})
     return entry
 
@@ -521,6 +568,22 @@ def run_identity(run):
     return {key: run.get(key) for key in ("id", "experiment_id", "job_id", "plan", "source_tree", "input_tree", "image_id")}
 
 
+def _check_legacy_result(app, run, arm, record):
+    # Older seals bind both digests, but only the normalized object was kept in the object store.
+    normalized = record.get("result")
+    if normalized is None and record.get("result_sha256"):
+        normalized = digest(b"null")  # JSON null was represented by None, without an object.
+    if normalized == record.get("result_sha256"):
+        return
+    path = app.store.root / "runs" / identifier(run["id"]) / arm / "output" / "result.json"
+    with regular_file(path) as stream:
+        raw = stream.read(MAX_RESULT + 1)
+    if len(raw) > MAX_RESULT or digest(raw) != record.get("result_sha256"):
+        raise ValueError("Original result does not match the sealed digest")
+    if digest(dumps(loads(raw, exact_numbers=True)).encode()) != normalized:
+        raise ValueError("Original result disagrees with the stored object")
+
+
 def evaluate(app, run):
     """Re-derive the verdict from the plan and stored result objects; the run row's own status is not trusted."""
     arms = run.get("arms") or {}
@@ -533,7 +596,7 @@ def evaluate(app, run):
         return {**run, "status": "FAIL", "checks": [], "reproduced": False, "benefit": None,
                 "reason": run.get("reason") if run.get("status") == "FAIL" and run.get("reason") else "run has no sealed arm facts"}
     seal = app.store.json(run["sealed"])  # rehashed on read
-    if seal.get("schema") != 2:
+    if seal.get("schema") not in (2, 3):
         return {**run, "status": "STALE", "checks": [], "reproduced": False, "benefit": None,
                 "reason": "Legacy seal has no run identity; register and run a new experiment"}
     facts = seal.get("arms", {})
@@ -544,7 +607,16 @@ def evaluate(app, run):
     loaded = {arm: {**record, "result": app.store.json(record["result"]) if record.get("result") else None}
               for arm, record in verified.items()}
     checks, reproduced, benefit = score(plan, loaded)
-    return {**run, "arms": verified, "checks": checks, "reproduced": reproduced, "benefit": benefit, "status": "PASS" if reproduced else "FAIL"}
+    score_status = "PASS" if reproduced else "FAIL"
+    if seal["schema"] == 2:
+        try:
+            for arm, record in verified.items():
+                _check_legacy_result(app, run, arm, record)
+        except (ValueError, OSError):
+            return {**run, "arms": verified, "score_status": score_status, "status": "STALE",
+                    "checks": [], "reproduced": False, "benefit": None,
+                    "reason": "Legacy result is ambiguous or cannot be verified; register and run a new experiment"}
+    return {**run, "arms": verified, "checks": checks, "reproduced": reproduced, "benefit": benefit, "status": score_status}
 
 
 def runs(app, experiment_id):
@@ -552,6 +624,7 @@ def runs(app, experiment_id):
     rows = (r for r in app.store.list("run", insertion_order=True) if r["experiment_id"] == experiment_id)
     confirmed = []
     for row in rows:
+        row.pop("score_status", None)  # Only a re-derived comparison can supply the historical score.
         if any(row[field] != experiment[field] for field in ("job_id", "plan", "source_tree", "input_tree")):
             confirmed.append({**row, "status": "FAIL", "reproduced": False, "benefit": None,
                               "checks": [], "reason": "Run record does not match the registered experiment"})
@@ -654,7 +727,7 @@ def collect(record, out, stdout, stderr):
                 raw = stream.read(MAX_RESULT + 1)
             if len(raw) > MAX_RESULT:
                 raise ValueError("result.json missing, unsafe or larger than 1 MiB")
-            record["result"], record["result_sha256"] = loads(raw), digest(raw)
+            record["result"], record["result_sha256"] = loads(raw, exact_numbers=True), digest(raw)
     finally:
         os.close(root_fd)
 
@@ -840,27 +913,34 @@ def remove_container(name):
         raise CleanupPending("Unable to confirm container removal") from exc
 
 
-def stop_container(proc, name, control_fd):
-    """Signal the launcher first and keep an unconfirmed cleanup recoverable."""
-    os.close(control_fd)
-    try:
-        proc.wait(timeout=35)
-    except subprocess.TimeoutExpired as exc:
-        raise CleanupPending("Launcher has not finished stopping the container") from exc
-    except (KeyboardInterrupt, SystemExit) as exc:
-        raise CleanupPending("Launcher cleanup was interrupted") from exc
+def confirm_removal(name):
     try:
         remove_container(name)
     except (KeyboardInterrupt, SystemExit) as exc:
         raise CleanupPending("Container cleanup was interrupted") from exc
 
 
+def stop_container(proc, name, control_fd=None):
+    """Signal the launcher first and keep an unconfirmed cleanup recoverable."""
+    if control_fd is not None:
+        os.close(control_fd)
+    else:
+        # Retry an interrupted close before waiting. A stream can safely be closed twice.
+        proc.stdin.close()
+    try:
+        proc.wait(timeout=35)
+    except subprocess.TimeoutExpired as exc:
+        raise CleanupPending("Launcher has not finished stopping the container") from exc
+    except (KeyboardInterrupt, SystemExit) as exc:
+        raise CleanupPending("Launcher cleanup was interrupted") from exc
+    confirm_removal(name)
+
+
 def run_arm(app, plan, image, experiment, run_dir, arm):
+    """Run and monitor the client. A normal return puts cleanup behind us."""
     out = run_dir / arm / "output"
     out.mkdir(parents=True, mode=0o700)
     name = "p2p-" + run_dir.name + "-" + arm
-    run = app.store.get("run", run_dir.name)
-    app.store.save("run", run_dir.name, {**run, "active_container": name})
     argv = container_argv(plan["limits"], image, plan["arms"][arm], experiment["source_path"], experiment["input_path"], out, name)
     stdout, stderr = run_dir / arm / "stdout.txt", run_dir / arm / "stderr.txt"
     started = time.monotonic()
@@ -873,16 +953,15 @@ def run_arm(app, plan, image, experiment, run_dir, arm):
             lock_fd = app.store._lock.fd
             if lock_fd is None:
                 raise ValueError("Container execution requires the workspace writer lock")
-            read_fd, write_fd = os.pipe()
             launcher = """
 import os, select, signal, subprocess, sys
-read_fd = int(sys.argv[1])
-name = sys.argv[2]
-podman_count = int(sys.argv[3])
-command = sys.argv[4:]
+read_fd = 0
+name = sys.argv[1]
+podman_count = int(sys.argv[2])
+command = sys.argv[3:]
 poller = select.poll()
 poller.register(read_fd, select.POLLIN | select.POLLHUP | select.POLLERR)
-client = subprocess.Popen(command, start_new_session=True)
+client = subprocess.Popen(command, stdin=subprocess.DEVNULL, start_new_session=True)
 try:
     while client.poll() is None:
         ready = poller.poll(100)
@@ -910,57 +989,49 @@ except BaseException:
     raise SystemExit(1)
 raise SystemExit(client.returncode)
 """
+            proc = root_pid = None
             try:
-                proc = subprocess.Popen([sys.executable, "-c", launcher, str(read_fd), name,
-                                         str(len(podman_command())), *argv],
-                                        stdout=o, stderr=e, stdin=subprocess.DEVNULL,
-                                        start_new_session=True, pass_fds=(lock_fd, read_fd))
-            except BaseException:
-                os.close(write_fd)
-                raise
-            finally:
-                os.close(read_fd)
-            deadline = time.monotonic() + plan["limits"]["timeout"] + 30  # the container has its own --timeout; the extra time is cleanup
-            def stop():
-                nonlocal write_fd
-                control_fd, write_fd = write_fd, None
-                stop_container(proc, name, control_fd)
-
-            root_pid = None
-            try:
-                while True:
-                    try:
-                        record["exit_code"] = proc.wait(timeout=POLL_SECONDS)
-                        if write_fd is not None:
-                            os.close(write_fd)
-                            write_fd = None
-                        if record["exit_code"] != 0:
-                            remove_container(name)
-                        break
-                    except subprocess.TimeoutExpired:
-                        pass
-                    try:
-                        root_pid = root_pid or container_root_pid(name)
-                        breach = output_breach(stdout, stderr, out, process_tree(root_pid) if root_pid else ())
-                    except OSError as exc:  # an output tree the watchdog cannot read is not an output tree it can ignore
-                        breach = "output directory cannot be inspected (" + type(exc).__name__ + ")"
-                    if breach or time.monotonic() > deadline:
-                        stop()
-                        record["exit_code"] = proc.returncode
-                        if breach:
-                            record["error"] = "output limit exceeded: " + breach
-                        else:
-                            record["timed_out"] = True
-                        break
-            except BaseException:  # KeyboardInterrupt and the like must not leave a running container without a watchdog
-                if write_fd is not None:
-                    stop()
-                raise
-            finally:
-                if write_fd is not None:
-                    os.close(write_fd)
+                # The launcher's stdin is the control pipe. Popen owns both ends during setup.
+                command = [sys.executable, "-c", launcher, name, str(len(podman_command())), *argv]
+                run = app.store.get("run", run_dir.name)
+                app.store.save("run", run_dir.name, {**run, "active_container": name})
+                proc = subprocess.Popen(command,
+                                        stdout=o, stderr=e, stdin=subprocess.PIPE, bufsize=0,
+                                        start_new_session=True, pass_fds=(lock_fd,))
+                with closing(proc.stdin):
+                    deadline = time.monotonic() + plan["limits"]["timeout"] + 30  # the container has its own --timeout; the extra time is cleanup
+                    while True:
+                        try:
+                            record["exit_code"] = proc.wait(timeout=POLL_SECONDS)
+                            break
+                        except subprocess.TimeoutExpired:
+                            pass
+                        try:
+                            root_pid = root_pid or container_root_pid(name)
+                            breach = output_breach(stdout, stderr, out, process_tree(root_pid) if root_pid else ())
+                        except OSError as exc:  # an output tree the watchdog cannot read is not an output tree it can ignore
+                            breach = "output directory cannot be inspected (" + type(exc).__name__ + ")"
+                        if breach or time.monotonic() > deadline:
+                            if breach:
+                                record["error"] = "output limit exceeded: " + breach
+                            else:
+                                record["timed_out"] = True
+                            break
+            finally:  # KeyboardInterrupt and the like must not leave a running container without a watchdog
+                if proc is not None and record["exit_code"] is None:
+                    stop_container(proc, name)
+            if record["exit_code"] is None:
+                record["exit_code"] = proc.returncode
+            elif record["exit_code"] != 0:
+                confirm_removal(name)
     except OSError as exc:
         record["error"] = str(exc)
+    record["seconds"] = round(time.monotonic() - started, 3)
+    return record
+
+
+def collect_arm(record, directory):
+    out, stdout, stderr = directory / "output", directory / "stdout.txt", directory / "stderr.txt"
     if not record["error"]:  # the last write can land between the final poll and the exit
         try:
             breach = output_breach(stdout, stderr, out)
@@ -968,13 +1039,11 @@ raise SystemExit(client.returncode)
             breach = "output directory cannot be inspected (" + type(exc).__name__ + ")"
         if breach:
             record["error"] = "output limit exceeded: " + breach
-    record["seconds"] = round(time.monotonic() - started, 3)
     try:
         collect(record, out, stdout, stderr)
     except Exception as exc:  # RecursionError, MemoryError, ValueError...: keep the run, never pass it
         record["result"], record["result_sha256"] = None, None
         record["error"] = record["error"] or f"Invalid container output ({type(exc).__name__}): {exc}"
-    return record
 
 
 def score(plan, arms):
@@ -1011,7 +1080,10 @@ def score(plan, arms):
                 baseline = next((c["actual"] for c in checks if c["metric"] == guard["metric"] and c["arm"] == "baseline"), None)
                 guards.append(paired_guard(guard, baseline, actual))
                 continue
-            ok = number(actual) and (actual <= guard["value"] if guard["op"] == "le" else actual >= guard["value"])
+            ok = False
+            if number(actual):
+                measured, threshold = Fraction(str(actual)), Fraction(str(guard["value"]))
+                ok = measured <= threshold if guard["op"] == "le" else measured >= threshold
             guards.append({**guard, "actual": actual, "passed": bool(ok)})
         benefit = {"metric": spec["metric"], "delta": delta,
                    "delta_exact": str(delta_decimal) if number(base) and number(cand) else None,
@@ -1021,7 +1093,9 @@ def score(plan, arms):
 
 
 def interrupted_attempt(run):
-    return {**run, "status": "INTERRUPTED", "reason": "Previous runner stopped without completion",
+    result = dict(run)
+    result.pop("active_container", None)
+    return {**result, "status": "INTERRUPTED", "reason": "Previous runner stopped without completion",
             "reproduced": False, "benefit": None}
 
 
@@ -1055,9 +1129,11 @@ def run_experiment(app, job_id, experiment_id):
     run = {"id": unique("run"), "experiment_id": experiment_id, "job_id": job_id, "started_at": now(),
            "plan": experiment["plan"], "source_tree": experiment["source_tree"], "input_tree": experiment["input_tree"]}
     app.store.save("run", run["id"], {**run, "status": "RUNNING", "arms": {}, "checks": []})
+    arm_pending = False
     try:
         try:
-            if tree_hash(experiment["source_path"]) != experiment["source_tree"]:
+            registered_reference(app, experiment, plan)
+            if tree_hash(experiment["source_path"], require_source=True) != experiment["source_tree"]:
                 raise ValueError("Source tree changed since registration")
             if experiment["input_path"] and tree_hash(experiment["input_path"]) != run["input_tree"]:
                 raise ValueError("Input tree changed since registration")
@@ -1081,12 +1157,19 @@ def run_experiment(app, job_id, experiment_id):
                     run.update(status="BLOCKED", reason=str(exc), arms=dict(arms), checks=[],
                                reproduced=False, benefit=None, finished_at=now())
                     return app.store.save("run", run["id"], run)
+            arm_pending = True
             record = run_arm(app, plan, run["image_id"], experiment, run_dir, arm)
+            # The client is finished even if persisting its result now fails.
+            arm_pending = False
+            if record["result"] is None:
+                # Persist the end of the launch before scanning potentially large output.
+                app.store.save("run", run["id"], {**run, "status": "RUNNING", "arms": dict(arms), "checks": []})
+                collect_arm(record, run_dir / arm)
             keep = record["result"]
             record["result"] = None if keep is None else app.store.put_json(keep)
             arms[arm] = record
             app.store.save("run", run["id"], {**run, "status": "RUNNING", "arms": dict(arms), "checks": []})
-        sealed = app.store.put_json({"schema": 2, "run": run_identity(run),
+        sealed = app.store.put_json({"schema": 3, "run": run_identity(run),
                                      "arms": {arm: {k: rec[k] for k in SEALED} for arm, rec in arms.items()}})
         saved = app.store.save("run", run["id"], {**run, "arms": arms, "sealed": sealed, "finished_at": now(), "status": "FAIL"})
         verdict = evaluate(app, saved)
@@ -1097,7 +1180,7 @@ def run_experiment(app, job_id, experiment_id):
         raise ValueError(str(exc)) from exc
     except (KeyboardInterrupt, SystemExit):
         current = app.store.get("run", run["id"])
-        if current.get("sealed"):
+        if current.get("sealed") or (arm_pending and current.get("active_container")):
             raise
         completed = current.get("arms", {})
         app.store.save("run", run["id"], {**run, "status": "INTERRUPTED", "reason": "Execution was interrupted",
@@ -1105,14 +1188,17 @@ def run_experiment(app, job_id, experiment_id):
                                          "finished_at": now()})
         raise
     except Exception as exc:  # the attempt must stay on record even when bookkeeping fails
-        completed = app.store.get("run", run["id"]).get("arms", {})
+        current = app.store.get("run", run["id"])
+        if current.get("sealed") or (arm_pending and current.get("active_container")):
+            raise
+        completed = current.get("arms", {})
         run.update(status="FAIL", reason=f"Run bookkeeping failed ({type(exc).__name__}): {exc}", arms=completed, checks=[], reproduced=False, benefit=None)
         return app.store.save("run", run["id"], run)
 
 
 def stale_reason(experiment, run, app=None):
     try:
-        if tree_hash(experiment["source_path"]) != run["source_tree"] or run["source_tree"] != experiment["source_tree"]:
+        if tree_hash(experiment["source_path"], require_source=True) != run["source_tree"] or run["source_tree"] != experiment["source_tree"]:
             return "source changed after the run"
         if experiment["input_path"] and tree_hash(experiment["input_path"]) != run["input_tree"]:
             return "input changed after the run"
@@ -1143,15 +1229,22 @@ def current_runs(app, experiment, *, historical=False):
                        else stale_reason(experiment, experiment))
     current_image, unverified = None, None
     if not historical and any(run.get("image_id") for run in history):
+        plan = app.store.json(experiment["plan"])
         try:
-            current_image = image_id(app.store.json(experiment["plan"])["image"])
+            registered_reference(app, experiment, plan)
+        except ValueError as exc:
+            snapshot_reason = snapshot_reason or f"Invalid registered reference: {exc}"
+        try:
+            current_image = image_id(plan["image"])
         except ValueError as exc:
             unverified = str(exc)
     for index, run in enumerate(history):
         reason = snapshot_reason
         if not reason and current_image and run.get("image_id") and run["image_id"] != current_image:
             reason = "container image changed after the run"
-        history[index] = {**run, "score_status": run["status"], "status": "STALE" if reason else run["status"],
+        if not reason and unverified is not None and run.get("image_id") and run["status"] == "PASS":
+            reason = "container image cannot currently be verified"
+        history[index] = {**run, "score_status": run.get("score_status", run["status"]), "status": "STALE" if reason else run["status"],
                           "reason": reason or run.get("reason"), "image_unverified": unverified if run.get("image_id") else None}
     return history
 
@@ -1259,7 +1352,7 @@ def outcome_for_job(app, job, run_histories=None):
         elif "PASS" in statuses:
             decision, why = "MIXED_EVIDENCE", "Some experiments passed while others failed, are stale, blocked or not run; no clean conclusion is possible."
         elif "STALE" in statuses:
-            decision, why = "STALE_EVIDENCE", "Source or inputs changed after the run; re-run the experiment."
+            decision, why = "STALE_EVIDENCE", "Check the source, inputs and container image against the recorded run before using its results."
         elif "FAIL" in statuses:
             decision, why = "EXPERIMENT_FAILED", "At least one experiment ran and failed its declared checks."
         elif "INTERRUPTED" in statuses or "RUNNING" in statuses:

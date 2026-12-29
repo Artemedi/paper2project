@@ -9,6 +9,7 @@ from pathlib import Path
 import tempfile
 import unittest
 from unittest.mock import patch
+import zipfile
 
 from paper2project import execution, findings, ingest, model
 from paper2project.core import App
@@ -261,6 +262,82 @@ class AuditP1Tests(unittest.TestCase):
         stored = app.store.json(r5["review_hash"])
         row = {"project_artifacts": [1]}
         self.assertEqual(findings.supported_tests(row, stored), {exp1["id"]})
+        dest = self.root / "findings.zip"
+        app.export(job["id"], dest)
+        with zipfile.ZipFile(dest) as archive:
+            exported = json.loads(archive.read("finding-reviews.json"))[r5["review_hash"]]
+        self.assertEqual(exported["test_reviews"][exp1["id"]]["premise"], "supported")
+        self.assertEqual(exported["test_reviews"][exp2["id"]]["premise"], "unknown")
+        self.assertEqual(findings.supported_tests(row, exported), {exp1["id"]})
+        self.assertNotIn("reviewer", exported["test_reviews"][exp1["id"]])
+
+    def test_review_packet_shows_only_current_finding_reviews(self):
+        app, p, job, exp, *_ = _two_exp_findings_fixture(self.root)
+        jid, pid = job["id"], p["id"]
+        token = app.review_packet(jid, blind=True)["finding_evidence"]["f1"]
+        review = {"finding_id": "f1", "evidence": token, "reviewer": "bob", "notes": "Trace reviewed",
+                  "premise": "unknown", "test_link": "unknown"}
+        saved = app.review_finding(jid, pid, review)
+        self.assertEqual(app.review_packet(jid)["finding_reviews"]["f1"]["evidence"], token)
+        app.add_experiment(jid, app.store.json(exp["plan"]))
+        self.assertEqual(app.review_packet(jid)["finding_reviews"], {})
+        self.assertIsNone(app.report(jid)["json"]["projects"][0]["findings"][0]["review_hash"])
+        self.assertEqual(app.store.get("job", jid)["finding_reviews"][pid]["f1"], saved["review_hash"])
+        current = app.review_packet(jid, blind=True)["finding_evidence"]["f1"]
+        app.review_finding(jid, pid, dict(review, evidence=current))
+        self.assertEqual(app.review_packet(jid)["finding_reviews"]["f1"]["evidence"], current)
+
+    def test_another_test_cannot_clear_a_current_contradiction(self):
+        app, p, job, a, b, obs_a, obs_b = _two_exp_findings_fixture(self.root)
+        token = app.review_packet(job["id"], p["id"], blind=True)["finding_evidence"]["f1"]
+        common = {"finding_id": "f1", "evidence": token, "reviewer": "bob", "notes": "Trace reviewed",
+                  "independence_basis": "Separate trace", "test_link": "relevant"}
+        first = dict(common, experiment_id=a["id"], premise="supported", second_observation=obs_a)
+        other = dict(common, experiment_id=b["id"], premise="contradicted", second_observation=obs_b)
+        app.review_finding(job["id"], p["id"], first)
+        app.review_finding(job["id"], p["id"], other)
+        neutral_b = dict(common, experiment_id=b["id"], premise="unknown")
+        for later in (dict(common, premise="unknown", test_link="unknown"), first, neutral_b, first):
+            change = app.review_finding(job["id"], p["id"], later)
+            self.assertEqual(change["status"], "REVIEWED_PREMISE_CONTRADICTED")
+            stored = app.store.json(change["review_hash"])
+            self.assertEqual(findings.supported_tests({"project_artifacts": [1]}, stored), set())
+        dest = self.root / "unresolved.zip"
+        app.export(job["id"], dest)
+        with zipfile.ZipFile(dest) as archive:
+            reviews = json.loads(archive.read("finding-reviews.json"))
+        conflict = reviews[change["review_hash"]]["test_reviews"][b["id"]]["unresolved_contradiction"]
+        self.assertEqual(reviews[conflict]["test_reviews"][b["id"]]["premise"], "contradicted")
+        self.assertNotIn("Trace reviewed", json.dumps(reviews))
+        resolved = app.review_finding(job["id"], p["id"], dict(other, premise="supported"))
+        self.assertEqual(resolved["status"], "REVIEWED_APPLICABILITY_SUPPORTED")
+
+    def test_legacy_link_needs_its_own_premise_review(self):
+        app, p, job, exp, other, obs, _ = _two_exp_findings_fixture(self.root)
+        token = app.review_packet(job["id"], p["id"], blind=True)["finding_evidence"]["f1"]
+        review = {"finding_id": "f1", "evidence": token, "reviewer": "bob", "notes": "Trace reviewed",
+                  "premise": "unknown", "test_link": "relevant", "experiment_id": exp["id"],
+                  "second_observation": obs, "independence_basis": "Separate trace"}
+        first = app.review_finding(job["id"], p["id"], review)
+        legacy = app.store.json(first["review_hash"])
+        del legacy["test_reviews"][exp["id"]]["premise"]
+        saved = app.store.get("job", job["id"])
+        saved["finding_reviews"][p["id"]]["f1"] = app.store.put_json(legacy)
+        app.store.save("job", job["id"], saved)
+        result = app.review_finding(job["id"], p["id"], {
+            "finding_id": "f1", "evidence": token, "reviewer": "carol", "notes": "Premise only",
+            "premise": "supported", "test_link": "unknown",
+        })
+        self.assertEqual(result["status"], "PENDING_SEMANTIC_REVIEW")
+        self.assertIn(exp["id"], app.store.json(result["review_hash"])["test_reviews"])
+        # Older records kept the last test id and its judgment together only at the top level.
+        legacy["premise"] = "contradicted"
+        saved["finding_reviews"][p["id"]]["f1"] = app.store.put_json(legacy)
+        app.store.save("job", job["id"], saved)
+        another = app.review_finding(job["id"], p["id"], dict(review, experiment_id=other["id"], premise="supported"))
+        self.assertEqual(another["status"], "REVIEWED_PREMISE_CONTRADICTED")
+        current = app.review_finding(job["id"], p["id"], dict(review, premise="supported"))
+        self.assertEqual(current["status"], "REVIEWED_APPLICABILITY_SUPPORTED")
 
     def test_c02_no_premature_test_link_rejected_on_partial_reviews(self):
         app, p, job, exp1, exp2, obs2, obs3 = _two_exp_findings_fixture(self.root)

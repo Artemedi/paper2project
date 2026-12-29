@@ -9,7 +9,6 @@ from pathlib import Path
 from unittest.mock import Mock, patch
 
 from paper2project import execution, findings, ingest, model
-from paper2project.core import App
 from paper2project.store import WorkspaceBusy
 
 

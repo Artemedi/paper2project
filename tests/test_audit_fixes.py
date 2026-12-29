@@ -277,6 +277,11 @@ class PdfIngestAuditTests(unittest.TestCase):
             "mechanical_ok": True,
             "all_sources_agent_reviewed": True,
         })
+        source_file.write_bytes(b"Changed after verification")
+        with self.assertRaisesRegex(ValueError, "source changed"):
+            app.import_reviewed_package(package, "paper-1", "Paper 1", None, good_qual, inventory, sources)
+        self.assertEqual(list((app.store.root / "objects").iterdir()), [])
+        source_file.write_bytes(source_bytes)
         rec = app.import_reviewed_package(package, "paper-1", "Paper 1", None, good_qual, inventory, sources)
         self.assertEqual(rec["id"], "paper-1")
 
@@ -582,6 +587,23 @@ class ExecutionAuditTests(unittest.TestCase):
         )
         self.assertIsNone(execution.git_head(repo))
 
+    def test_packed_ref_only_used_when_loose_ref_is_absent(self):
+        git = self.root / ".git"
+        branch = git / "refs" / "heads" / "main"
+        branch.parent.mkdir(parents=True)
+        (git / "HEAD").write_text("ref: refs/heads/main\n", encoding="utf-8")
+        (git / "packed-refs").write_text("a" * 40 + " refs/heads/main\n", encoding="utf-8")
+        self.assertEqual(execution.git_head(self.root), "a" * 40)
+        branch.write_text("b" * 40 + "\n", encoding="utf-8")
+        self.assertEqual(execution.git_head(self.root), "b" * 40)
+        branch.write_text("b" * 40 + " " * 4096, encoding="utf-8")
+        self.assertIsNone(execution.git_head(self.root))
+        target = branch.rename(git / "other")
+        branch.symlink_to(target)
+        self.assertIsNone(execution.git_head(self.root))
+        target.unlink()
+        self.assertIsNone(execution.git_head(self.root))
+
     def test_run_arm_closes_write_fd_before_remove_container(self):
         app = App(self.root / "ws")
         source = self.root / "source"
@@ -591,41 +613,24 @@ class ExecutionAuditTests(unittest.TestCase):
         run_dir.mkdir(parents=True)
         app.store.save("run", run_id, {"id": run_id})
 
-        real_pipe = os.pipe
-        real_close = os.close
-        tracked_write_fds = []
-        events = []
-
-        def track_pipe():
-            read_fd, write_fd = real_pipe()
-            tracked_write_fds.append(write_fd)
-            return read_fd, write_fd
-
-        def track_close(fd):
-            if fd in tracked_write_fds:
-                events.append("close_write_fd")
-            return real_close(fd)
-
         def fail_remove(name):
-            events.append("remove_container")
+            self.assertTrue(fake_proc.stdin.closed)
             raise execution.CleanupPending("Unable to confirm container removal")
 
-        fake_proc = Mock(wait=Mock(return_value=1), returncode=1)
+        fake_proc = Mock(stdin=io.BytesIO(), wait=Mock(return_value=1), returncode=1)
         plan = {"limits": execution.LIMITS, "arms": {"baseline": ["false"]}}
         exp = {"source_path": str(source), "input_path": None}
 
         with app.store.writer(), \
              patch.object(execution, "podman_command", return_value=["podman"]), \
-             patch.object(execution.subprocess, "Popen", return_value=fake_proc), \
+             patch.object(execution.subprocess, "Popen", return_value=fake_proc) as launch, \
              patch.object(execution, "remove_container", side_effect=fail_remove), \
-             patch.object(execution, "stop_container") as stop_mock, \
-             patch.object(execution.os, "pipe", side_effect=track_pipe), \
-             patch.object(execution.os, "close", side_effect=track_close):
+             patch.object(execution, "stop_container") as stop_mock:
             with self.assertRaises(execution.CleanupPending):
                 execution.run_arm(app, plan, "img-id", exp, run_dir, "baseline")
 
         stop_mock.assert_not_called()
-        self.assertEqual(events, ["close_write_fd", "remove_container"])
+        self.assertEqual(launch.call_args.kwargs["stdin"], subprocess.PIPE)
 
     def test_collect_preserves_first_error_across_breaches(self):
         stdout = self.root / "stdout"
@@ -669,6 +674,7 @@ class ExecutionAuditTests(unittest.TestCase):
         self.assertNotIn("symlink or special file", rec3["error"])
 
     def test_outcome_for_job_findings_only_lifecycle_progression(self):
+        self.enterContext(patch.object(execution, "image_id", return_value="img-123"))
         app, p, _, job, assets, source, inputs = _setup_findings_workspace(self.root, with_git_and_ref=True)
         plan = {
             "kind": "project_benefit",
@@ -708,8 +714,7 @@ class ExecutionAuditTests(unittest.TestCase):
             return {"result": res, "result_sha256": app_obj.store.put_json(res),
                     "exit_code": 0, "error": None, "timed_out": False}
 
-        with patch.object(execution, "image_id", return_value="img-123"), \
-             patch.object(execution, "run_arm", side_effect=fake_arm):
+        with patch.object(execution, "run_arm", side_effect=fake_arm):
             run = app.run_experiment(job["id"], exp["id"])
         self.assertEqual(run["status"], "PASS")
         self.assertTrue(run["benefit"]["met"])
@@ -753,6 +758,27 @@ class ExecutionAuditTests(unittest.TestCase):
                             project_id=p["id"], evidence=pkt["evidence"], verified_experiments=[exp["id"]])
         out4 = execution.outcome_for_job(app, app.status(job["id"]))[0]
         self.assertEqual(out4["decision"], "BENEFIT_DEMONSTRATED")
+
+        # A later independent contradiction rules out the earlier positive verdict.
+        previous = app.store.json(review_res["review_hash"])
+        change = app.review_finding(job["id"], p["id"], {
+            "finding_id": "f1", "evidence": blind_pkt["finding_evidence"]["f1"],
+            "reviewer": "reviewer-carol", "premise": "contradicted", "test_link": "unknown",
+            "second_observation": previous["second_observation"],
+            "independence_basis": "Separate benchmark measurement.", "notes": "Premise disproved.",
+        })
+        self.assertEqual(change["status"], "REVIEWED_PREMISE_CONTRADICTED")
+        row = app.report(job["id"])["json"]["projects"][0]
+        self.assertEqual(row["decision"], "FINDINGS_REVIEWED")
+        self.assertEqual(app.record_decisions(job["id"])[0]["decision"], row["decision"])
+        partial = app.review_finding(job["id"], p["id"], {
+            "finding_id": "f1", "evidence": blind_pkt["finding_evidence"]["f1"],
+            "reviewer": "reviewer-dave", "premise": "unknown", "test_link": "unknown",
+            "notes": "No new observation.",
+        })
+        self.assertEqual(partial["status"], "REVIEWED_PREMISE_CONTRADICTED")
+        self.assertEqual(app.store.json(partial["review_hash"])["unresolved_contradiction"], change["review_hash"])
+        self.assertEqual(app.report(job["id"])["json"]["projects"][0]["decision"], "FINDINGS_REVIEWED")
 
 
 class CoreAuditTests(unittest.TestCase):
@@ -806,6 +832,9 @@ class CoreAuditTests(unittest.TestCase):
             exp_export = json.loads(archive.read(f"experiments/{exp['id']}.json"))
 
         finding = report["analysis"]["assessments"][0]["findings"][0]
+        for citation in finding["research_citations"]:
+            self.assertNotIn("quote", citation)
+            self.assertEqual(len(citation["quote_sha256"]), 64)
         for field in ("target", "premise", "falsifier"):
             self.assertNotIn(secret_oracle, finding[field])
             self.assertIn("local-name:redacted", finding[field])
@@ -1118,12 +1147,58 @@ class McpAuditTests(unittest.TestCase):
         response = json.loads(out.getvalue().strip())
         self.assertEqual(response, {"jsonrpc": "2.0", "id": None, "error": {"code": -32700, "message": "Parse error"}})
 
+    def test_numeric_metadata_and_experiment_measurements_have_different_precision_rules(self):
+        requests = (b'{"jsonrpc":"2.0","id":1,"method":"ping","params":{"_meta":{"progress":0.1234567890123456789}}}\n'
+                    b'{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"experiment_add",'
+                    b'"arguments":{"job_id":"j","plan":{"benefit":{"min_delta":1e-400}}}}}\n'
+                    b'{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"experiment_add",'
+                    b'"_meta":{"progress":0.1234567890123456789,"tiny":1e-9999999999999999999},'
+                    b'"arguments":{"job_id":"j","plan":{"benefit":{"min_delta":0.1}}}}}\n'
+                    b'{"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"experiment_add",'
+                    b'"arguments":{"job_id":"j","plan":{"benefit":{"min_delta":1,"min_delta":0}}}}}\n')
+        app = App(self.root / "ws")
+        out = io.StringIO()
+        with patch.object(mcp.sys, "stdin", Mock(buffer=io.BytesIO(requests))), redirect_stdout(out), \
+                patch.object(app, "add_experiment", return_value={}) as add:
+            mcp.serve(app)
+        ping, experiment, valid, duplicate = map(json.loads, out.getvalue().splitlines())
+        self.assertEqual(ping["result"], {})
+        self.assertEqual(experiment["error"]["code"], -32700)
+        self.assertFalse(valid["result"]["isError"])
+        self.assertEqual(duplicate["error"]["code"], -32700)
+        add.assert_called_once_with("j", {"benefit": {"min_delta": 0.1}})
+
 
 class PackageReleaseAuditTests(unittest.TestCase):
     def setUp(self):
         tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
         self.root = Path(tmp.name)
+
+    def test_failed_release_rebuild_preserves_previous_zip(self):
+        notice = self.root / "NOTICE.md"
+        notice.write_bytes(b"notice")
+        with patch.object(package_release, "ROOT", self.root), redirect_stdout(io.StringIO()), \
+                patch.object(package_release, "collect", return_value=[notice]) as collect:
+            package_release.main()
+            archive, = (self.root / "dist").iterdir()
+            original = archive.read_bytes()
+            notice.write_bytes(b"updated notice")
+            collect.return_value = [notice, self.root / "missing"]
+            with self.assertRaises(FileNotFoundError):
+                package_release.main()
+            collect.return_value = [notice]
+            with patch.object(zipfile.ZipFile, "read", return_value=b"{}"), \
+                    self.assertRaisesRegex(ValueError, "manifest"):
+                package_release.main()
+            self.assertEqual(archive.read_bytes(), original)
+            self.assertEqual(list(archive.parent.iterdir()), [archive])
+
+    def test_documented_benefit_plan_is_valid(self):
+        readme = Path(__file__).resolve().parents[1] / "docs" / "product" / "README.md"
+        blocks = readme.read_text(encoding="utf-8").split("```json\n")
+        plan = next(b for b in blocks if b.startswith('{"kind": "project_benefit"')).split("\n```")[0]
+        execution.validate_plan(json.loads(plan.replace("<40 hex>", "a" * 40)), {"my-app"})
 
     def test_release_zip_uses_deflated_and_manifest_permissions(self):
         repo = self.root / "release"

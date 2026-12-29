@@ -3,6 +3,7 @@ from __future__ import annotations
 
 from contextlib import contextmanager
 from datetime import datetime, timezone
+from decimal import Decimal, InvalidOperation
 try:
     import fcntl
 except ImportError:
@@ -52,9 +53,28 @@ def _finite(text):
     return value
 
 
-def loads(value):
+def exact_float(text):
+    value = _finite(text)
     try:
-        return json.loads(value, parse_float=_finite,
+        if Decimal(text) != Decimal(str(value)):
+            raise ValueError("JSON number loses precision when stored")
+    except InvalidOperation as exc:
+        raise ValueError("JSON number is outside the supported decimal range") from exc
+    return value
+
+
+def unique_object(pairs):
+    """Reject ambiguous objects before a JSON decoder silently overwrites earlier fields."""
+    result = dict(pairs)
+    if len(result) != len(pairs):
+        raise ValueError("Duplicate JSON object key")
+    return result
+
+
+def loads(value, *, exact_numbers=False):
+    try:
+        return json.loads(value, parse_float=exact_float if exact_numbers else _finite,
+                          object_pairs_hook=unique_object if exact_numbers else None,
                           parse_constant=lambda x: (_ for _ in ()).throw(ValueError("Nonfinite JSON value: " + x)))
     except RecursionError as exc:
         raise ValueError("JSON nesting is too deep") from exc
@@ -66,6 +86,18 @@ def digest(value):
 
 def unique(prefix):
     return prefix + "-" + uuid.uuid4().hex[:16]
+
+
+def tree_entries(root):
+    """Enumerate without following directory links or suppressing listing errors."""
+    pending = [root]
+    while pending:
+        with os.scandir(pending.pop()) as entries:
+            for entry in entries:
+                path = Path(entry.path)
+                yield path
+                if entry.is_dir(follow_symlinks=False):
+                    pending.append(path)
 
 
 @contextmanager
@@ -168,6 +200,10 @@ def _validated_record(kind, key, body):
     record = loads(body)
     if kind in _ID_KINDS and (not isinstance(record, dict) or record.get("id") != key):
         raise ValueError(f"{kind.capitalize()} record index disagrees with its body: {key}")
+    if kind == "decision" and isinstance(record, dict) and "object" in record:
+        obj = record["object"]
+        if not isinstance(obj, str) or key != "d-" + obj[:40]:
+            raise ValueError("Decision record index disagrees with its object: " + key)
     return record
 
 
@@ -296,6 +332,12 @@ class Store:
         if row is None:
             raise ValueError(f"Unknown {kind}: {key}")
         return _validated_record(kind, key, row[0])
+
+    def contains(self, kind, key):
+        """Check registration without depending on the contents of any other record."""
+        with self.db() as db:
+            return db.execute("SELECT 1 FROM records WHERE kind=? AND id=?",
+                              (identifier(kind), identifier(key))).fetchone() is not None
 
     def list(self, kind, *, insertion_order=False):
         identifier(kind)

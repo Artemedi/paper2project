@@ -11,7 +11,7 @@ from pathlib import Path
 import sys
 
 from . import __version__
-from .store import loads
+from .store import exact_float, loads, unique_object
 
 PROTOCOLS = ("2024-11-05", "2025-03-26", "2025-06-18")
 S, I, O, A, B = "string", "integer", "object", "array", "boolean"
@@ -127,6 +127,14 @@ def handle(request, app, listing, allow_execution, allow_network, allow_review=F
     return {"jsonrpc": "2.0", "id": rid, "result": result}
 
 
+def _checked_number(text):
+    try:
+        return exact_float(text)
+    except ValueError:
+        # A string differs from the original float. Only a difference inside the plan matters.
+        return text
+
+
 def serve(app, allow_roots=(), allow_execution=False, allow_network=False, allow_review=False):
     roots = []
     for r in allow_roots:
@@ -143,7 +151,17 @@ def serve(app, allow_roots=(), allow_execution=False, allow_network=False, allow
             print("MCP message exceeds 8 MiB; closing", file=sys.stderr)
             return None
         try:
-            response = handle(loads(line), app, listing, allow_execution, allow_network, allow_review)
+            request = loads(line)
+            params = request.get("params") if isinstance(request, dict) else None
+            if (isinstance(params, dict) and request.get("method") == "tools/call"
+                    and params.get("name") == "experiment_add" and isinstance(params.get("arguments"), dict)
+                    and isinstance(params["arguments"].get("plan"), dict)):
+                # Only the plan reaches the scorer. Transport metadata may use ordinary JSON floats.
+                checked = json.loads(line, parse_float=_checked_number,
+                                     object_pairs_hook=unique_object)["params"]["arguments"]["plan"]
+                if checked != params["arguments"]["plan"]:
+                    raise ValueError("JSON number loses precision when stored")
+            response = handle(request, app, listing, allow_execution, allow_network, allow_review)
         except (ValueError, UnicodeError, RecursionError):
             response = {"jsonrpc": "2.0", "id": None, "error": {"code": -32700, "message": "Parse error"}}
         except Exception as exc:

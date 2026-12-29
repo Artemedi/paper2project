@@ -59,18 +59,19 @@ def parser():
     s.add_argument("--start", type=int, default=1)
     s.add_argument("--count", type=int, default=80)
 
-    s = sub.add_parser("analyze", help="standalone: ask an OpenAI-compatible endpoint for a grounded analysis")
+    s = sub.add_parser("analyze", allow_abbrev=False, help="standalone: ask an OpenAI-compatible endpoint for a grounded analysis")
     s.add_argument("job_id")
     s.add_argument("--base-url", default=os.environ.get("PAPER2PROJECT_API_BASE"))
     s.add_argument("--model", default=os.environ.get("PAPER2PROJECT_MODEL"))
     s.add_argument("--key-env", default="PAPER2PROJECT_API_KEY", help="NAME of the environment variable holding the API key")
+    s.add_argument("--structured-output", action="store_true", help="request strict json_schema output from a supporting model endpoint")
     s.add_argument("--query", default="")
     s.add_argument("--yes-send", action="store_true", help="confirm that project and research text is sent to the endpoint")
     s = sub.add_parser("submit-analysis", help="submit an analysis JSON file written by a human or agent")
     s.add_argument("job_id")
     s.add_argument("file")
     s.add_argument("--author", help="Declared analysis author")
-    s = sub.add_parser("review")
+    s = sub.add_parser("review", allow_abbrev=False)
     s.add_argument("job_id")
     s.add_argument("--decision", choices=["pass", "revise"], required=True)
     s.add_argument("--notes", required=True)
@@ -104,12 +105,12 @@ def parser():
     s = sub.add_parser("decisions", help="record the current decisions and print the stored history of a job")
     s.add_argument("job_id")
     s.add_argument("--no-record", action="store_true", help="only print the history, do not record the current state")
-    s = sub.add_parser("export")
+    s = sub.add_parser("export", allow_abbrev=False)
     s.add_argument("job_id")
     s.add_argument("destination")
     s.add_argument("--include-memory", action="store_true", help="include full private project and research text")
 
-    s = sub.add_parser("serve", help="stdio MCP server for a host agent")
+    s = sub.add_parser("serve", allow_abbrev=False, help="stdio MCP server for a host agent")
     s.add_argument("--allow-root", action="append", default=[], help="directory MCP clients may import from (repeatable)")
     s.add_argument("--allow-execution", action="store_true", help="let clients run container experiments")
     s.add_argument("--allow-review", action="store_true", help="let clients record the independent analysis review (off: the analysing agent cannot approve itself)")
@@ -162,7 +163,7 @@ def run(args):
     if c == "analyze":
         if not args.yes_send:
             raise ValueError("Analysis sends project and research text to the endpoint; repeat with --yes-send to confirm")
-        endpoint = model.Endpoint(args.base_url, args.model, args.key_env)
+        endpoint = model.Endpoint(args.base_url, args.model, args.key_env, structured_output=args.structured_output)
         return model.analyze(app, args.job_id, endpoint, args.query,
                              on_send=lambda ep: print(f"Sending snapshot text to {ep.host} (model {ep.model})", file=sys.stderr))
     if c == "submit-analysis":
@@ -175,7 +176,7 @@ def run(args):
         return app.review_finding(args.job_id, args.project, loads(Path(args.file).read_text(encoding="utf-8")))
     if c == "experiment":
         if a == "add":
-            return app.add_experiment(args.job_id, loads(Path(args.plan).read_text(encoding="utf-8")))
+            return app.add_experiment(args.job_id, loads(Path(args.plan).read_text(encoding="utf-8"), exact_numbers=True))
         if a == "run":
             return app.run_experiment(args.job_id, args.experiment_id)
         return app.experiments(args.job_id)
